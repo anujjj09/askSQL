@@ -10,6 +10,13 @@ load_dotenv()
 
 app = Flask(__name__)
 
+
+class UpstreamAPIError(Exception):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
 SYSTEM_PROMPT = """You are AskSQL, an assistant that converts natural language into PostgreSQL SQL.
 Return only valid JSON with this exact shape:
 {
@@ -53,6 +60,7 @@ def _call_llm(query: str, schema: str) -> Dict[str, Any]:
     gemini_key = os.getenv("GEMINI_API_KEY")
 
     if openrouter_key:
+        provider = "OpenRouter"
         endpoint = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1/chat/completions")
         model = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
         headers = {
@@ -62,6 +70,7 @@ def _call_llm(query: str, schema: str) -> Dict[str, Any]:
             "X-Title": "AskSQL MVP",
         }
     elif openai_key:
+        provider = "OpenAI"
         endpoint = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
         model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
         headers = {
@@ -69,6 +78,7 @@ def _call_llm(query: str, schema: str) -> Dict[str, Any]:
             "Content-Type": "application/json",
         }
     elif gemini_key:
+        provider = "Gemini"
         endpoint = os.getenv(
             "GEMINI_BASE_URL",
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -105,7 +115,28 @@ def _call_llm(query: str, schema: str) -> Dict[str, Any]:
         }
         response = requests.post(endpoint, headers=headers, json=payload, timeout=30)
 
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        status_code = response.status_code if response is not None else 502
+        message = f"{provider} request failed."
+
+        try:
+            body = response.json()
+            # Gemini format: {"error": {"message": "..."}}
+            # OpenAI/OpenRouter format: {"error": {"message": "..."}} or string fallback
+            detail = body.get("error", {}) if isinstance(body, dict) else {}
+            if isinstance(detail, dict):
+                detail_message = detail.get("message")
+            else:
+                detail_message = str(detail)
+
+            if detail_message:
+                message = detail_message
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+        raise UpstreamAPIError(status_code=status_code, message=message) from exc
 
     body = response.json()
     if gemini_key and not (openrouter_key or openai_key):
@@ -147,6 +178,23 @@ def generate() -> Any:
     try:
         result = _call_llm(query, schema)
         return jsonify(result)
+    except UpstreamAPIError as exc:
+        # Return a precise status for client-side handling when possible.
+        if exc.status_code == 429:
+            return (
+                jsonify({
+                    "error": "AI provider quota or rate limit reached. Please retry shortly or upgrade quota.",
+                    "details": exc.message,
+                }),
+                429,
+            )
+        return (
+            jsonify({
+                "error": "The AI service is temporarily unavailable. Please try again in a moment.",
+                "details": exc.message,
+            }),
+            502,
+        )
     except requests.RequestException:
         return (
             jsonify({
